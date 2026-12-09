@@ -19,11 +19,11 @@ from polars.testing import assert_frame_equal
 from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_GE_2
 from polars_io_tools.io_sources.util import (
     _known_sort_columns,
-    _known_sorted,
     _resolve_endpoint_hostname,
     _storage_options_for,
     extract_description_block,
     inject_description_block,
+    known_sorted,
     partition_exclusion_predicate,
     register_io_source_with_is_pure,
     with_columns_topo,
@@ -1179,27 +1179,71 @@ class TestWithColumnsTopoPickle:
 _SORTABLE = pl.DataFrame({"t": [3, 1, 2], "id": [1, 1, 0], "x": [7, 8, 9]})
 
 
+_NULLABLE = pl.DataFrame({"t": [3, None, 1, 2], "id": [1, 1, 0, 0]})
+
+
 @pytest.mark.parametrize(
-    ("frame", "columns", "known"),
+    ("frame", "by", "options", "known"),
     [
-        pytest.param(_SORTABLE.lazy().set_sorted("t"), ["t"], True, id="hinted"),
-        pytest.param(_SORTABLE.lazy().sort("t").filter(pl.col("x") > 7), ["t"], True, id="sorted_then_filtered"),
-        pytest.param(_SORTABLE.lazy().sort("id", "t"), ["id", "t"], True, id="sorted_by_two_columns"),
-        pytest.param(_SORTABLE.sort("t").lazy(), ["t"], True, id="sorted_frame"),
-        pytest.param(_SORTABLE.lazy().sort("id", "t"), ["t"], False, id="sorted_by_another_column_first"),
-        pytest.param(_SORTABLE.lazy().sort("t", descending=True), ["t"], False, id="sorted_descending"),
-        pytest.param(_SORTABLE.lazy(), ["t"], False, id="unsorted"),
-        pytest.param(_SORTABLE.lazy().set_sorted("t"), ["missing"], False, id="missing_column"),
+        pytest.param(_SORTABLE.lazy().set_sorted("t"), ["t"], {}, True, id="hinted"),
+        pytest.param(_SORTABLE.lazy().set_sorted("t"), "t", {}, True, id="hinted_by_a_column_name"),
+        pytest.param(_SORTABLE.lazy().sort("t").filter(pl.col("x") > 7), ["t"], {}, True, id="sorted_then_filtered"),
+        pytest.param(_SORTABLE.lazy().sort("id", "t"), ["id", "t"], {}, True, id="sorted_by_two_columns"),
+        pytest.param(_SORTABLE.sort("t").lazy(), ["t"], {}, True, id="sorted_frame"),
+        pytest.param(_SORTABLE.lazy().sort("id", "t"), ["t"], {}, False, id="sorted_by_another_column_first"),
+        pytest.param(_SORTABLE.lazy().sort("t", "id"), ["t"], {}, False, id="sort_key_prefix_is_missed"),
+        pytest.param(_SORTABLE.lazy().sort("t", descending=True), ["t"], {}, False, id="sorted_descending"),
+        pytest.param(_SORTABLE.lazy().sort("t", descending=True), ["t"], {"descending": True}, True, id="probed_descending"),
+        pytest.param(_SORTABLE.lazy().set_sorted("t", descending=True), "t", {"descending": True}, True, id="hinted_descending"),
+        pytest.param(_SORTABLE.lazy().set_sorted("t"), "t", {"descending": True}, False, id="hinted_ascending_probed_descending"),
+        pytest.param(
+            _SORTABLE.lazy().sort("id", "t", descending=[False, True]),
+            ["id", "t"],
+            {"descending": [False, True]},
+            True,
+            id="mixed_directions",
+        ),
+        pytest.param(_NULLABLE.lazy().sort("t", nulls_last=True), "t", {"nulls_last": True}, True, id="nulls_last"),
+        pytest.param(_NULLABLE.lazy().sort("t", nulls_last=True), "t", {}, False, id="nulls_last_probed_nulls_first"),
+        pytest.param(_NULLABLE.lazy().sort("t"), "t", {"nulls_last": True}, False, id="nulls_first_probed_nulls_last"),
+        pytest.param(_SORTABLE.lazy(), ["t"], {}, False, id="unsorted"),
+        pytest.param(_SORTABLE.lazy().set_sorted("t"), ["missing"], {}, False, id="missing_column"),
     ],
 )
-def test_known_sorted(frame, columns, known):
-    assert _known_sorted(frame, columns) == (known and POLARS_ELIDES_SORTED_SORTS)
+def test_known_sorted(frame, by, options, known):
+    assert known_sorted(frame, by, **options) == (known and POLARS_ELIDES_SORTED_SORTS)
+
+
+@pytest.mark.parametrize(
+    ("frame", "by", "options"),
+    [
+        pytest.param(_SORTABLE.lazy().sort("t").filter(pl.col("x") > 7), ["t"], {}, id="sorted_then_filtered"),
+        pytest.param(_SORTABLE.lazy().sort("id", "t"), ["id", "t"], {}, id="sorted_by_two_columns"),
+        pytest.param(
+            _SORTABLE.lazy().sort("id", "t", descending=[False, True]),
+            ["id", "t"],
+            {"descending": [False, True]},
+            id="mixed_directions",
+        ),
+        pytest.param(_NULLABLE.lazy().sort("t", nulls_last=True), ["t"], {"nulls_last": True}, id="nulls_last"),
+    ],
+)
+def test_known_sorted_frames_are_in_that_order(frame, by, options):
+    assert known_sorted(frame, by, **options) == POLARS_ELIDES_SORTED_SORTS
+    out = frame.collect()
+    assert_frame_equal(out, out.sort(by, maintain_order=True, **options))
 
 
 def test_known_sorted_does_not_see_through_an_io_source():
     lf = register_io_source_with_is_pure(lambda *_: iter([_SORTABLE.sort("t")]), schema=_SORTABLE.schema)
-    assert not _known_sorted(lf, ["t"])
-    assert _known_sorted(lf.set_sorted("t"), ["t"]) == POLARS_ELIDES_SORTED_SORTS
+    assert not known_sorted(lf, ["t"])
+    assert known_sorted(lf.set_sorted("t"), ["t"]) == POLARS_ELIDES_SORTED_SORTS
+
+
+def test_known_sorted_is_exported_from_the_package():
+    import polars_io_tools
+
+    assert polars_io_tools.known_sorted is known_sorted
 
 
 @pytest.mark.parametrize(

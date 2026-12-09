@@ -27,6 +27,7 @@ __all__ = (
     "extract_description_block",
     "filter_no_pushdown",
     "inject_description_block",
+    "known_sorted",
     "partition_exclusion_predicate",
     "partition_key",
     "register_io_source_with_is_pure",
@@ -593,11 +594,56 @@ def _explain_detail_or_facts(description: str | None, **facts: Any) -> str | Non
     return "; ".join(shown) or None
 
 
-def _known_sorted(lf: pl.LazyFrame, columns: Sequence[str]) -> bool:
+def known_sorted(
+    lf: pl.LazyFrame,
+    by: str | Sequence[str],
+    *,
+    descending: bool | Sequence[bool] = False,
+    nulls_last: bool | Sequence[bool] = False,
+) -> bool:
+    """Whether Polars already knows that ``lf`` is sorted by ``by``, checked from its plan without reading any data.
+
+    Polars drops a sort from the plan when it knows the frame is already in that order, for example after
+    ``set_sorted``, after an earlier ``sort`` that later steps keep, or for a DataFrame whose column carries a sorted
+    flag. This plans ``lf.sort(by, descending=descending, nulls_last=nulls_last)`` and returns True only if that plan is
+    identical to the plan of ``lf``. The query is never run, but planning it may resolve the schemas of its sources.
+
+    True can be relied on, for example to decide whether to call ``set_sorted`` on the output of an IO source that
+    keeps the order of its input. False only means Polars does not know, so frames that are sorted can be missed:
+
+    - Before Polars 1.40.0 a known sort is never dropped, so this always returns False.
+    - Polars does not see through an IO source such as ``register_io_source``, or through steps that may reorder rows.
+    - A prefix of the sort keys is not recognized: a frame sorted by ``["t", "id"]`` is not known to be sorted by ``"t"``.
+    - A plan with a ``CACHE`` node never matches, because Polars numbers the caches anew in each plan.
+    - When Polars cannot plan the sort, for example for a column that does not exist, this returns False.
+
+    Args:
+        lf: The frame to check.
+        by: The column or columns, in sort-key order.
+        descending: Whether each column is in descending order, as for ``LazyFrame.sort``.
+        nulls_last: Whether nulls are placed last in each column, as for ``LazyFrame.sort``.
+
+    Returns:
+        True if Polars knows ``lf`` is sorted by ``by`` with that direction and null placement, otherwise False.
+
+    Example:
+        The True results below are from Polars 1.40.0 and later.
+
+        >>> lf = pl.LazyFrame({"t": [1, 2, 3], "id": [0, 1, 0]})
+        >>> known_sorted(lf.set_sorted("t"), "t")  # doctest: +SKIP
+        True
+        >>> known_sorted(lf.sort("id", "t"), ["id", "t"])  # doctest: +SKIP
+        True
+        >>> known_sorted(lf.sort("id", "t"), "t")
+        False
+        >>> known_sorted(lf, "t")
+        False
+    """
     if not POLARS_ELIDES_SORTED_SORTS:
         return False
+    columns = [by] if isinstance(by, str) else list(by)
     try:
-        return lf.sort(list(columns)).explain() == lf.explain()
+        return lf.sort(columns, descending=descending, nulls_last=nulls_last).explain() == lf.explain()
     except pl.exceptions.PolarsError:
         return False
 
@@ -614,7 +660,7 @@ def _known_sort_columns(lf: pl.LazyFrame) -> list[str]:
         found = sorted((line.find(marker), name) for name in names for marker in (f"'{name}':", f'col("{name}")') if marker in line)
         columns = list(dict.fromkeys(name for _, name in found))
         for end in range(len(columns), 0, -1):
-            if _known_sorted(lf, columns[:end]):
+            if known_sorted(lf, columns[:end]):
                 return columns[:end]
     return []
 

@@ -511,3 +511,17 @@ with disable_optimizations():
 Context manager that replaces `piot` optimizations with their plain-Polars equivalents,
 so `LazyFrame.explain()` produces a readable plan and results can be compared with and
 without optimization.
+
+### `known_sorted`
+
+```python
+known_sorted(lf, by, *, descending=False, nulls_last=False) -> bool
+```
+
+Whether Polars already knows that `lf` is sorted by `by`, checked from the plan without
+reading any data. It plans `lf.sort(by, descending=..., nulls_last=...)` and returns
+`True` only if Polars drops that sort because the frame is already in that order, for
+example after `set_sorted` or an earlier `sort`. `True` can be relied on; `False` only means
+Polars does not know. It is always `False` before Polars 1.40.0, behind an IO source, for
+a prefix of the sort keys (sorted by `["t", "id"]` is not known to be sorted by `"t"`), and
+for plans that contain a `CACHE` node.
